@@ -4,6 +4,7 @@ import base64
 import time
 
 from app.game_modes.registry import get_game_mode
+from app.redis_client import get_room_state, save_room_state
 
 rooms = {}
 
@@ -22,8 +23,27 @@ def create_code():
 def get_or_create_room(requested_code):
     code = (requested_code or "").strip().upper() or create_code()
     if code not in rooms:
+        room = restore_room(code)
+        if room is not None:
+            return room
         rooms[code] = {"code": code, "phase": "lobby", "modeId": "aware-imposter", "categoryIds": ["everyday-objects"], "clueMode": "text", "players": [], "round": None, "roundHistory": [], "chat": [], "lastResult": None, "settings": {"eliminateTies": False, "suddenDeath": True}}
+        save_room_state(code, rooms[code])
     return rooms[code]
+
+
+def restore_room(room_code):
+    code = (room_code or "").strip().upper()
+    if code in rooms:
+        return rooms[code]
+    room = get_room_state(code)
+    if room is None or room.get("code") != code:
+        return None
+    now = time.monotonic()
+    for player in room.get("players", []):
+        player["connected"] = False
+        player["disconnected_at"] = now
+    rooms[code] = room
+    return room
 
 
 def create_room():
@@ -35,7 +55,8 @@ def join_room(room_code):
     if not code:
         return create_room()
     if code not in rooms:
-        raise ValueError("Room not found. Check the room code and try again.")
+        if restore_room(code) is None:
+            raise ValueError("Room not found. Check the room code and try again.")
     return rooms[code]
 
 

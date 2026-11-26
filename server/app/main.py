@@ -31,8 +31,10 @@ from app.lobby.room_manager import (
     leave_player,
     return_to_lobby,
     transfer_admin,
+    restore_room,
     rooms,
 )
+from app.redis_client import delete_room_state, save_room_state
 
 load_dotenv()
 app = FastAPI(title="Imposter Object API")
@@ -167,7 +169,7 @@ async def expire_never_say_do_voting(room, round_state):
         await finish_never_say_do_voting(room)
 
 
-async def handle_event(websocket, event, payload):
+async def _handle_event(websocket, event, payload):
     room_code = websocket.scope.get("room_code")
     player_id = websocket.scope.get("player_id")
     room = rooms.get(room_code) if room_code else None
@@ -191,7 +193,8 @@ async def handle_event(websocket, event, payload):
         return
 
     if event == "room:rejoin":
-        room = rooms.get((payload.get("roomCode") or "").strip().upper())
+        room_code = (payload.get("roomCode") or "").strip().upper()
+        room = rooms.get(room_code) or restore_room(room_code)
         if room is None:
             raise ValueError("Room not found. Start or join a room from the home screen.")
         player = rejoin_player(room, payload.get("playerId"), payload.get("name", ""), payload.get("avatar"), payload.get("avatarColor"))
@@ -407,6 +410,20 @@ async def handle_event(websocket, event, payload):
         raise ValueError(f"Unknown event: {event}")
 
 
+async def handle_event(websocket, event, payload):
+    await _handle_event(websocket, event, payload)
+    room_code = websocket.scope.get("room_code")
+    room = rooms.get(room_code)
+    if room is None:
+        return
+    if not active_players(room):
+        rooms.pop(room_code, None)
+        connections.pop(room_code, None)
+        delete_room_state(room_code)
+        return
+    save_room_state(room_code, room)
+
+
 def secrets_token():
     return os.urandom(8).hex()
 
@@ -437,6 +454,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 if player["id"] == player_id:
                     player["connected"] = False
                     player["disconnected_at"] = asyncio.get_running_loop().time()
+            save_room_state(room_code, room)
             async def expire_disconnect():
                 await asyncio.sleep(30)
                 if room_code not in rooms:
@@ -449,7 +467,14 @@ async def websocket_endpoint(websocket: WebSocket):
                     if room["phase"] not in ("lobby", "results", "ended") and len(active_players(room)) < 2:
                         room["phase"] = "ended"
                     await broadcast(room)
+                    if not active_players(room):
+                        rooms.pop(room_code, None)
+                        connections.pop(room_code, None)
+                        delete_room_state(room_code)
+                    else:
+                        save_room_state(room_code, room)
             asyncio.create_task(expire_disconnect())
             if room["phase"] == "predictions":
                 await finish_never_say_do_voting(room)
             await broadcast(room)
+            save_room_state(room_code, room)
