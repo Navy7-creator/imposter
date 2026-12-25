@@ -8,9 +8,19 @@ function createSocket() {
 	const websocketUrl = serverUrl.replace(/^http/, 'ws') + '/ws';
 	const eventListeners = new Map();
 	const responseCallbacks = new Map();
+	const connectionListeners = new Set();
 	const pending = [];
 	let nextId = 1;
 	let websocket;
+	let reconnectTimer;
+	let reconnectDelay = 1000;
+	let reconnectEnabled = false;
+	let connectionStatus = 'closed';
+
+	const notifyConnection = (status) => {
+		connectionStatus = status;
+		connectionListeners.forEach((listener) => listener(status));
+	};
 
 	const flush = () => {
 		while (websocket?.readyState === WebSocket.OPEN && pending.length) {
@@ -20,18 +30,35 @@ function createSocket() {
 
 	return {
 		connect() {
+			reconnectEnabled = true;
+			window.clearTimeout(reconnectTimer);
 			if (websocket && websocket.readyState !== WebSocket.CLOSED) return;
-			websocket = new WebSocket(websocketUrl);
-			websocket.onopen = flush;
-			websocket.onerror = () => {
+			notifyConnection('connecting');
+			const currentSocket = new WebSocket(websocketUrl);
+			websocket = currentSocket;
+			currentSocket.onopen = () => {
+				reconnectDelay = 1000;
+				notifyConnection('open');
+				flush();
+			};
+			currentSocket.onerror = () => {
 				responseCallbacks.forEach((callback) => callback({ error: 'Connection failed. Please try again.' }));
 				responseCallbacks.clear();
 			};
-			websocket.onclose = () => {
+			currentSocket.onclose = () => {
+				if (websocket !== currentSocket) return;
+				websocket = undefined;
 				responseCallbacks.forEach((callback) => callback({ error: 'Connection closed. Please reconnect.' }));
 				responseCallbacks.clear();
+				notifyConnection('closed');
+				if (reconnectEnabled) {
+					reconnectTimer = window.setTimeout(() => {
+						if (reconnectEnabled) this.connect();
+					}, reconnectDelay);
+					reconnectDelay = Math.min(reconnectDelay * 2, 10000);
+				}
 			};
-			websocket.onmessage = ({ data }) => {
+			currentSocket.onmessage = ({ data }) => {
 				let message;
 				try {
 					message = JSON.parse(data);
@@ -62,10 +89,21 @@ function createSocket() {
 			const listeners = eventListeners.get(event) || [];
 			eventListeners.set(event, listeners.filter((item) => item !== listener));
 		},
+		onConnection(listener) {
+			connectionListeners.add(listener);
+			listener(connectionStatus);
+		},
+		offConnection(listener) {
+			connectionListeners.delete(listener);
+		},
 		disconnect() {
+			reconnectEnabled = false;
+			window.clearTimeout(reconnectTimer);
 			pending.length = 0;
-			websocket?.close();
+			const currentSocket = websocket;
 			websocket = undefined;
+			notifyConnection('disconnected');
+			currentSocket?.close();
 		},
 		removeAllListeners() {
 			eventListeners.clear();

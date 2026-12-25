@@ -51,6 +51,18 @@ def test_room_state_can_be_loaded_and_deleted(monkeypatch):
     assert redis_module.get_room_state("ABCD") is None
 
 
+def test_room_session_tokens_are_included_in_redis_snapshots(monkeypatch):
+    client = FakeRedis()
+    monkeypatch.setattr(redis_module, "redis_client", client)
+
+    redis_module.save_room_state(
+        "ABCD",
+        {"code": "ABCD", "players": [{"id": "player-1", "sessionToken": "session-secret"}]},
+    )
+
+    assert json.loads(client.values["room:ABCD"])["players"][0]["sessionToken"] == "session-secret"
+
+
 def test_redis_helpers_are_noops_without_a_configured_client(monkeypatch):
     monkeypatch.setattr(redis_module, "redis_client", None)
 

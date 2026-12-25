@@ -1,5 +1,6 @@
 import React from 'react';
 import RoomShare from '../RoomShare';
+import ConnectionStatus from '../ConnectionStatus';
 import GamePicker from '../../features/games/GamePicker';
 import CategoryPicker from '../setup/CategoryPicker';
 import ClueModePicker from '../setup/ClueModePicker';
@@ -38,6 +39,8 @@ export default function RoomScreen({
   chooseGame,
   chooseCategories,
   chooseClueMode,
+  goBackSetupStep,
+  canGoBackSetup,
   start,
   submitDescription,
   vote,
@@ -46,13 +49,17 @@ export default function RoomScreen({
   returnToLobby,
   playAgain,
   chooseAnotherGame,
-  backHome,
   exitGame,
   liveDrawings,
   predictionOwnership,
+  muted,
+  toggleMuted,
+  reconnecting,
+  recoveryToast,
 }) {
   return (
     <main className={`shell theme-${theme}`}>
+      <ConnectionStatus reconnecting={reconnecting} roomCode={room.code} toast={recoveryToast} />
       <header className="topbar">
         <div className="masthead">
           <span className="mark">IF</span>
@@ -60,15 +67,28 @@ export default function RoomScreen({
         </div>
 
         <RoomShare code={room.code} />
-        <button className="secondary leave-button" onClick={leaveRoom}>Leave Game</button>
+        <button
+          type="button"
+          className="secondary sound-toggle"
+          onClick={toggleMuted}
+          aria-pressed={!muted}
+          aria-label={muted ? 'Unmute sound effects' : 'Mute sound effects'}
+        >
+          {muted ? '🔇 Sound Off' : '🔊 Sound On'}
+        </button>
+        <button className="secondary leave-button" onClick={leaveRoom}>Exit Game</button>
         <span className="room-pill">ROOM {room.code}</span>
       </header>
 
       <section className="game">
         <div className="phase">
-          <span>ROUND 01</span>
+          <span>ROUND {String(room.roundNumber || 1).padStart(2, '0')}</span>
           <strong>{room.phase.replace('-', ' ')}</strong>
         </div>
+
+        {room.phase === 'lobby' && currentPlayer?.isAdmin && canGoBackSetup && (
+          <button type="button" className="secondary" onClick={goBackSetupStep}>← Back</button>
+        )}
 
         {room.phase === 'lobby' && currentPlayer?.isAdmin && setupStep === 'game' && (
           <GamePicker chooseGame={chooseGame} />
@@ -147,7 +167,7 @@ export default function RoomScreen({
 
         {room.phase === 'voting' && room.modeId === 'aware-imposter' && <Voting room={room} currentPlayer={currentPlayer} vote={vote} error={error} />}
         {room.phase === 'voting' && room.modeId === 'unaware-imposter' && <Voting room={room} currentPlayer={currentPlayer} vote={vote} error={error} />}
-        {room.phase === 'results' && <Results results={results || room.lastResult} personalResults={personalResults} room={room} returnToLobby={returnToLobby} playAgain={playAgain} chooseAnotherGame={chooseAnotherGame} exitGame={exitGame} backHome={backHome} />}
+        {room.phase === 'results' && <Results results={results || room.lastResult} personalResults={personalResults} room={room} playAgain={playAgain} chooseAnotherGame={chooseAnotherGame} exitGame={exitGame} isAdmin={currentPlayer?.isAdmin} />}
         {room.phase === 'ended' && (
           <div className="content">
             <p className="eyebrow">Game ended</p>

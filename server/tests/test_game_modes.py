@@ -1,12 +1,14 @@
+import asyncio
 import json
 from pathlib import Path
 
 import pytest
 
+from app import main
 from app.game_modes import aware_imposter, drawing_imposter, guess_number, guess_the_lie, never_say_do
 from app.game_modes.content import choose, choose_imposter_round
 from app.game_modes.registry import MODES
-from app.lobby.room_manager import active_players, add_chat_message, add_player, chat_recipients, exit_game, leave_player, public_room, rooms, start_round
+from app.lobby.room_manager import active_players, add_chat_message, add_player, chat_recipients, exit_game, leave_player, public_room, reconnect_player, return_to_lobby, rooms, set_mode, start_round
 
 
 PLAYERS = [{"id": f"player-{index}", "name": f"Player {index}", "avatar": "sun", "connected": True} for index in range(4)]
@@ -34,9 +36,29 @@ def test_start_round_contract_for_every_active_mode():
                 add_player(room, player.copy())
             start_round(room, PLAYERS[0]["id"])
             assert room["round"] is not None
+            assert room["roundNumber"] == 1
             assert room["phase"] != "lobby"
         finally:
             rooms.pop(room_code, None)
+
+
+def test_next_round_keeps_room_code_and_increments_round_number():
+    room_code = "TEST-NEXT-ROUND"
+    room = {"code": room_code, "phase": "lobby", "modeId": "aware-imposter", "categoryIds": ["everyday-objects"], "players": [], "round": None, "chat": [], "settings": {}}
+    rooms[room_code] = room
+    try:
+        for player in PLAYERS:
+            add_player(room, player.copy())
+
+        start_round(room, PLAYERS[0]["id"])
+        room["phase"] = "results"
+        return_to_lobby(room, PLAYERS[0]["id"])
+        start_round(room, PLAYERS[0]["id"])
+
+        assert room["code"] == room_code
+        assert room["roundNumber"] == 2
+    finally:
+        rooms.pop(room_code, None)
 
 
 def test_two_players_can_start_and_one_left_player_ends_game():
@@ -99,6 +121,30 @@ def test_exit_game_returns_persistent_room_to_lobby():
     assert room["phase"] == "lobby"
     assert room["round"] is None
     assert len(room["players"]) == 2
+
+
+def test_scores_accumulate_across_rounds_and_game_modes(monkeypatch):
+    monkeypatch.setattr(main, "save_result", lambda room, result: None)
+    room = {
+        "code": "TEST-CUMULATIVE-SCORE",
+        "phase": "lobby",
+        "modeId": "aware-imposter",
+        "players": [
+            {"id": "player-0", "score": 0, "isAdmin": True},
+            {"id": "player-1", "score": 0, "isAdmin": False},
+        ],
+    }
+
+    first_result = main.finalize_result(room, {"scores": {"player-0": 300, "player-1": 500}})
+    assert first_result["scores"] == {"player-0": 300, "player-1": 500}
+
+    room["phase"] = "results"
+    return_to_lobby(room, "player-0")
+    set_mode(room, "guess-number", "player-0")
+    next_result = main.finalize_result(room, {"scores": {"player-0": 50, "player-1": 200}})
+
+    assert next_result["scores"] == {"player-0": 350, "player-1": 700}
+    assert [player["score"] for player in room["players"]] == [350, 700]
 
 
 def test_public_room_handles_rounds_without_descriptions():
@@ -418,6 +464,40 @@ def test_public_room_hides_never_say_do_questions_and_correct_targets():
     assert public_state["answersSubmitted"] == 0
 
 
+def test_public_room_exposes_guess_the_lie_statements_without_truth_flags():
+    round_state = guess_the_lie.create_round(PLAYERS)
+    for index, player in enumerate(PLAYERS):
+        guess_the_lie.submit_statements(
+            round_state,
+            player["id"],
+            [f"Truth {index} A", f"Truth {index} B", f"Lie {index}"],
+        )
+    room = {
+        "code": "TEST-LIE-STATEMENTS",
+        "phase": "voting",
+        "modeId": "guess-the-lie",
+        "categoryIds": ["everyday-objects"],
+        "clueMode": "text",
+        "players": [
+            {**player, "isAdmin": index == 0}
+            for index, player in enumerate(PLAYERS)
+        ],
+        "round": round_state,
+        "chat": [],
+        "settings": {},
+    }
+
+    public_statements = public_room(room)["statements"]
+
+    assert len(public_statements) == 12
+    assert all(set(item) == {"playerId", "statement"} for item in public_statements)
+    assert {item["statement"] for item in public_statements} == {
+        statement["text"]
+        for statements in round_state["statements"].values()
+        for statement in statements
+    }
+
+
 def test_chat_routes_public_whisper_and_excluded_messages():
     room = {
         "code": "TEST-CHAT",
@@ -506,6 +586,169 @@ def test_guess_the_lie_round_accepts_statements_and_votes():
     result = guess_the_lie.resolve_round(round_state)
     assert len(result["statements"]) == 4
     assert len(result["votes"]) == 4
+
+
+def test_guess_number_confirmation_broadcasts_results_room_state(monkeypatch):
+    round_state = guess_number.create_round(PLAYERS)
+    target_id = PLAYERS[0]["id"]
+    guardian_id = next(
+        player_id
+        for player_id, guarded_id in round_state["guarded_player_id"].items()
+        if guarded_id == target_id
+    )
+    round_state["guesses"].append(
+        {"playerId": target_id, "targetId": target_id, "guess": round_state["numbers"][target_id]}
+    )
+    round_state["pending_confirmation"] = {
+        "guardianId": guardian_id,
+        "targetId": target_id,
+        "guesserId": target_id,
+        "number": round_state["numbers"][target_id],
+    }
+    room = {
+        "code": "TEST-GUESS-RESULTS",
+        "phase": "confirmation",
+        "modeId": "guess-number",
+        "players": [{**player, "score": 0} for player in PLAYERS],
+        "round": round_state,
+    }
+    broadcasts = []
+
+    async def record_broadcast(_room, event="room:updated", data=None):
+        broadcasts.append(event)
+
+    class Socket:
+        scope = {"room_code": room["code"], "player_id": guardian_id}
+
+    monkeypatch.setitem(rooms, room["code"], room)
+    monkeypatch.setattr(main, "broadcast", record_broadcast)
+    monkeypatch.setattr(main, "save_result", lambda *_: None)
+    try:
+        asyncio.run(main._handle_event(Socket(), "round:confirm-guess", {}))
+    finally:
+        rooms.pop(room["code"], None)
+
+    assert room["phase"] == "results"
+    assert broadcasts == ["room:updated", "round:results"]
+
+
+def test_reconnect_requires_session_token_and_keeps_token_private():
+    room = {
+        "code": "TEST-RECONNECT",
+        "phase": "lobby",
+        "modeId": "aware-imposter",
+        "categoryIds": ["everyday-objects"],
+        "clueMode": "text",
+        "players": [],
+        "round": None,
+        "chat": [],
+        "settings": {},
+        "lastResult": None,
+    }
+    player = add_player(room, {"id": "player-0", "name": "One", "avatar": "😀"})
+    token = player["sessionToken"]
+    player["connected"] = False
+
+    with pytest.raises(ValueError, match="session"):
+        reconnect_player(room, player["id"], "invalid-token")
+
+    assert reconnect_player(room, player["id"], token)["connected"] is True
+    assert "sessionToken" not in public_room(room)["players"][0]
+
+
+def test_reconnect_event_restores_public_room_and_private_assignment(monkeypatch):
+    round_state = aware_imposter.create_round(PLAYERS, ["everyday-objects"])
+    room = {
+        "code": "TEST-RECONNECT-EVENT",
+        "phase": "descriptions",
+        "modeId": "aware-imposter",
+        "categoryIds": ["everyday-objects"],
+        "clueMode": "text",
+        "players": [{**player, "sessionToken": f"token-{index}", "isAdmin": index == 0} for index, player in enumerate(PLAYERS)],
+        "round": round_state,
+        "roundHistory": [],
+        "chat": [],
+        "settings": {},
+        "lastResult": None,
+    }
+    rooms[room["code"]] = room
+    sent = []
+
+    class Socket:
+        scope = {}
+
+        async def send_json(self, message):
+            sent.append(message)
+
+    async def skip_status_broadcast(*_args):
+        return None
+
+    monkeypatch.setattr(main, "broadcast_to_others", skip_status_broadcast)
+    socket = Socket()
+
+    try:
+        asyncio.run(main._handle_event(
+            socket,
+            "reconnect_player",
+            {
+                "roomCode": room["code"],
+                "playerId": PLAYERS[0]["id"],
+                "sessionToken": "token-0",
+            },
+        ))
+    finally:
+        rooms.pop(room["code"], None)
+
+    success = next(message["data"] for message in sent if message.get("event") == "RECONNECT_SUCCESS")
+    assert success["room"]["phase"] == "descriptions"
+    assert success["privateAssignment"]["mode"] == "aware-imposter"
+    assert "sessionToken" not in success["room"]["players"][0]
+    assert socket.scope == {"room_code": room["code"], "player_id": PLAYERS[0]["id"]}
+
+
+def test_guess_the_lie_completion_broadcasts_results_room_state(monkeypatch):
+    round_state = guess_the_lie.create_round(PLAYERS)
+    for index, player in enumerate(PLAYERS):
+        guess_the_lie.submit_statements(
+            round_state,
+            player["id"],
+            [f"Truth {index} A", f"Truth {index} B", f"Lie {index}"],
+        )
+    for index, player in enumerate(PLAYERS[:-1]):
+        guess_the_lie.submit_vote(
+            round_state, player["id"], PLAYERS[(index + 1) % len(PLAYERS)]["id"], 0
+        )
+    room = {
+        "code": "TEST-LIE-RESULTS",
+        "phase": "voting",
+        "modeId": "guess-the-lie",
+        "players": [{**player, "score": 0} for player in PLAYERS],
+        "round": round_state,
+    }
+    broadcasts = []
+
+    async def record_broadcast(_room, event="room:updated", data=None):
+        broadcasts.append(event)
+
+    class Socket:
+        scope = {"room_code": room["code"], "player_id": PLAYERS[-1]["id"]}
+
+    monkeypatch.setitem(rooms, room["code"], room)
+    monkeypatch.setattr(main, "broadcast", record_broadcast)
+    monkeypatch.setattr(main, "save_result", lambda *_: None)
+    try:
+        asyncio.run(
+            main._handle_event(
+                Socket(),
+                "round:guess-lie-vote",
+                {"targetId": PLAYERS[0]["id"], "statementIndex": 0},
+            )
+        )
+    finally:
+        rooms.pop(room["code"], None)
+
+    assert room["phase"] == "results"
+    assert broadcasts == ["room:updated", "round:results"]
 
 
 def test_script_json_files_have_shared_schema():
