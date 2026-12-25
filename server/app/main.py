@@ -1,6 +1,8 @@
 import asyncio
 import json
 import os
+import secrets
+import time
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -12,7 +14,7 @@ from app.game_modes.categories import CATEGORY_CATALOG
 from app.game_modes.registry import get_game_mode
 from app.lobby.room_manager import (
     add_player,
-    rejoin_player,
+    reconnect_player,
     advance_after_descriptions,
     advance_after_votes,
     get_or_create_room,
@@ -31,8 +33,10 @@ from app.lobby.room_manager import (
     leave_player,
     return_to_lobby,
     transfer_admin,
+    restore_room,
     rooms,
 )
+from app.redis_client import delete_room_state, save_room_state
 
 load_dotenv()
 app = FastAPI(title="Imposter Object API")
@@ -44,6 +48,7 @@ app.add_middleware(
 )
 connections = {}
 NEVER_SAY_DO_VOTING_TIMEOUT_SECONDS = 90
+prediction_timer_tasks = {}
 
 
 @app.on_event("startup")
@@ -86,13 +91,29 @@ async def broadcast(room, event="room:updated", data=None):
     )
 
 
-async def assignments(room):
+async def broadcast_to_others(room, excluded_player_id, event, data):
+    await asyncio.gather(
+        *(
+            websocket.send_json({"event": event, "data": data})
+            for player_id, websocket in connections.get(room["code"], {}).items()
+            if player_id != excluded_player_id
+        ),
+        return_exceptions=True,
+    )
+
+
+def private_assignment(room, player_id):
     mode = get_game_mode(room["modeId"])
+    if room["modeId"] == "never-say-do":
+        return mode.private_assignment(room["round"], player_id, active_players(room))
+    return mode.private_assignment(room["round"], player_id)
+
+
+async def assignments(room):
     for player in active_players(room):
         websocket = connections.get(room["code"], {}).get(player["id"])
         if websocket:
-            assignment = mode.private_assignment(room["round"], player["id"], active_players(room)) if room["modeId"] == "never-say-do" else mode.private_assignment(room["round"], player["id"])
-            await send_event(websocket, "round:assignment", assignment)
+            await send_event(websocket, "round:assignment", private_assignment(room, player["id"]))
 
 
 async def prediction_ownership(room):
@@ -162,12 +183,30 @@ async def finish_never_say_do_voting(room):
 
 
 async def expire_never_say_do_voting(room, round_state):
-    await asyncio.sleep(NEVER_SAY_DO_VOTING_TIMEOUT_SECONDS)
+    deadline = round_state.get("prediction_deadline")
+    if deadline is None:
+        deadline = time.time() + NEVER_SAY_DO_VOTING_TIMEOUT_SECONDS
+        round_state["prediction_deadline"] = deadline
+    await asyncio.sleep(max(0, deadline - time.time()))
     if room.get("round") is round_state:
         await finish_never_say_do_voting(room)
 
 
-async def handle_event(websocket, event, payload):
+def schedule_never_say_do_voting_expiry(room):
+    round_state = room["round"]
+    round_state.setdefault(
+        "prediction_deadline",
+        time.time() + NEVER_SAY_DO_VOTING_TIMEOUT_SECONDS,
+    )
+    task_key = (room["code"], id(round_state))
+    task = prediction_timer_tasks.get(task_key)
+    if task is None or task.done():
+        prediction_timer_tasks[task_key] = asyncio.create_task(
+            expire_never_say_do_voting(room, round_state)
+        )
+
+
+async def _handle_event(websocket, event, payload):
     room_code = websocket.scope.get("room_code")
     player_id = websocket.scope.get("player_id")
     room = rooms.get(room_code) if room_code else None
@@ -183,26 +222,75 @@ async def handle_event(websocket, event, payload):
         }
         if not player["name"]:
             raise ValueError("A player name is required")
-        add_player(room, player)
+        player["sessionToken"] = secrets.token_urlsafe(24)
+        player = add_player(room, player)
         websocket.scope["room_code"], websocket.scope["player_id"] = room["code"], player["id"]
         connections.setdefault(room["code"], {})[player["id"]] = websocket
-        await send_event(websocket, "room:joined", {"room": public_room(room, player["id"]), "player": player})
+        await send_event(
+            websocket,
+            "room:joined",
+            {
+                "room": public_room(room, player["id"]),
+                "player": {
+                    key: player.get(key)
+                    for key in ("id", "name", "avatar", "avatarColor", "isAdmin", "score")
+                },
+                "sessionToken": player["sessionToken"],
+            },
+        )
         await broadcast(room)
         return
 
-    if event == "room:rejoin":
-        room = rooms.get((payload.get("roomCode") or "").strip().upper())
+    if event == "reconnect_player":
+        room_code = (payload.get("roomCode") or "").strip().upper()
+        room = rooms.get(room_code) or restore_room(room_code)
         if room is None:
-            raise ValueError("Room not found. Start or join a room from the home screen.")
-        player = rejoin_player(room, payload.get("playerId"), payload.get("name", ""), payload.get("avatar"), payload.get("avatarColor"))
+            await send_event(
+                websocket,
+                "ROOM_CLOSED",
+                {"roomCode": room_code, "message": "That game room has ended."},
+            )
+            raise ValueError("That game room has ended.")
+        try:
+            player = reconnect_player(
+                room, payload.get("playerId"), payload.get("sessionToken")
+            )
+        except ValueError as error:
+            await send_event(
+                websocket,
+                "KICKED",
+                {"roomCode": room_code, "message": str(error)},
+            )
+            raise
         websocket.scope["room_code"], websocket.scope["player_id"] = room["code"], player["id"]
         connections.setdefault(room["code"], {})[player["id"]] = websocket
-        await send_event(websocket, "room:joined", {"room": public_room(room, player["id"]), "player": player})
-        if room.get("round") and room["phase"] not in ("lobby", "ended"):
-            mode = get_game_mode(room["modeId"])
-            await send_event(websocket, "round:assignment", mode.private_assignment(room["round"], player["id"], active_players(room)) if room["modeId"] == "never-say-do" else mode.private_assignment(room["round"], player["id"]))
-        await broadcast(room)
+        assignment = None
+        if room.get("round") and room["phase"] not in ("lobby", "ended", "results"):
+            assignment = private_assignment(room, player["id"])
+        if room["phase"] == "predictions" and room.get("round"):
+            schedule_never_say_do_voting_expiry(room)
+        await send_event(
+            websocket,
+            "RECONNECT_SUCCESS",
+            {
+                "room": public_room(room, player["id"]),
+                "player": {
+                    key: player.get(key)
+                    for key in ("id", "name", "avatar", "avatarColor", "isAdmin", "score")
+                },
+                "privateAssignment": assignment,
+            },
+        )
+        await broadcast_to_others(
+            room,
+            player["id"],
+            "PLAYER_RECONNECTED",
+            {"playerId": player["id"], "connected": True},
+        )
         return
+
+    if event == "room:rejoin":
+        raise ValueError("Reconnect using the session token saved for this room.")
 
     if room is None:
         raise ValueError("Join a room first")
@@ -297,6 +385,7 @@ async def handle_event(websocket, event, payload):
             room["phase"] = "results"
             result = mode.resolve_round(room["round"])
             finalize_result(room, result)
+            await broadcast(room)
             await broadcast(room, "round:results", result)
         else:
             await broadcast(room)
@@ -307,6 +396,7 @@ async def handle_event(websocket, event, payload):
         room["phase"] = "results"
         result = mode.resolve_round(room["round"])
         finalize_result(room, result)
+        await broadcast(room)
         await broadcast(room, "round:results", result)
     elif event == "round:answer" and room["modeId"] == "never-say-do":
         if room["phase"] != "questions":
@@ -322,9 +412,9 @@ async def handle_event(websocket, event, payload):
         }
         if required_writers <= answered_writers:
             room["phase"] = "predictions"
+            schedule_never_say_do_voting_expiry(room)
             await broadcast(room)
             await prediction_ownership(room)
-            asyncio.create_task(expire_never_say_do_voting(room, room["round"]))
         else:
             await broadcast(room)
     elif event == "round:prediction" and room["modeId"] == "never-say-do":
@@ -360,6 +450,7 @@ async def handle_event(websocket, event, payload):
             room["phase"] = "results"
             result = mode.resolve_round(room["round"])
             finalize_result(room, result)
+            await broadcast(room)
             await broadcast(room, "round:results", result)
         else:
             await broadcast(room)
@@ -373,6 +464,7 @@ async def handle_event(websocket, event, payload):
                 room["round"]["winner"] = winning
                 result = mode.results(room["round"])
                 finalize_result(room, result)
+                await broadcast(room)
                 await broadcast(room, "round:results", result)
                 return
             room["phase"] = "day"
@@ -395,6 +487,7 @@ async def handle_event(websocket, event, payload):
                 room["round"]["winner"] = winning
                 result = mode.results(room["round"])
                 finalize_result(room, result)
+                await broadcast(room)
                 await broadcast(room, "round:results", result)
             else:
                 room["phase"] = "night"
@@ -405,6 +498,20 @@ async def handle_event(websocket, event, payload):
             await broadcast(room)
     else:
         raise ValueError(f"Unknown event: {event}")
+
+
+async def handle_event(websocket, event, payload):
+    await _handle_event(websocket, event, payload)
+    room_code = websocket.scope.get("room_code")
+    room = rooms.get(room_code)
+    if room is None:
+        return
+    if not active_players(room):
+        rooms.pop(room_code, None)
+        connections.pop(room_code, None)
+        delete_room_state(room_code)
+        return
+    save_room_state(room_code, room)
 
 
 def secrets_token():
@@ -428,15 +535,17 @@ async def websocket_endpoint(websocket: WebSocket):
     except WebSocketDisconnect:
         room_code = websocket.scope.get("room_code")
         player_id = websocket.scope.get("player_id")
+        if connections.get(room_code, {}).get(player_id) is not websocket:
+            return
         if room_code in connections:
             connections[room_code].pop(player_id, None)
         if room_code in rooms:
             room = rooms[room_code]
-            leaving_player = next((player for player in room["players"] if player["id"] == player_id), None)
             for player in room["players"]:
                 if player["id"] == player_id:
                     player["connected"] = False
                     player["disconnected_at"] = asyncio.get_running_loop().time()
+            save_room_state(room_code, room)
             async def expire_disconnect():
                 await asyncio.sleep(30)
                 if room_code not in rooms:
@@ -449,7 +558,14 @@ async def websocket_endpoint(websocket: WebSocket):
                     if room["phase"] not in ("lobby", "results", "ended") and len(active_players(room)) < 2:
                         room["phase"] = "ended"
                     await broadcast(room)
+                    if not active_players(room):
+                        rooms.pop(room_code, None)
+                        connections.pop(room_code, None)
+                        delete_room_state(room_code)
+                    else:
+                        save_room_state(room_code, room)
             asyncio.create_task(expire_disconnect())
             if room["phase"] == "predictions":
                 await finish_never_say_do_voting(room)
             await broadcast(room)
+            save_room_state(room_code, room)

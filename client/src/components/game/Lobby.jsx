@@ -29,7 +29,8 @@ export default function Lobby({ room, currentPlayer, start, error, emit, leaveRo
             <span className={`avatar color-${player.avatarColor || 'cyan'}`}>{player.left ? '🏃' : player.avatar}</span>
             <strong>{player.name}</strong>
             {player.isAdmin && <small>ADMIN</small>}
-            {player.left && <small>LEFT · {player.score || 0} pts</small>}
+            {player.left && <small>LEFT</small>}
+            <small>{player.score || 0} pts</small>
           </div>
         ))}
       </div>
@@ -46,7 +47,7 @@ export default function Lobby({ room, currentPlayer, start, error, emit, leaveRo
 
       <div className="action-group">
         {currentPlayer?.isAdmin && <button className="primary" onClick={start} disabled={!canStart}>Start round <span>→</span></button>}
-        <button className="secondary" onClick={leaveRoom}>Exit lobby</button>
+        <button className="secondary" onClick={leaveRoom}>Exit Game</button>
         <ScoringHelp />
       </div>
 

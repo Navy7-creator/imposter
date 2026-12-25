@@ -16,6 +16,7 @@ export default function WelcomeScreen({
   changeAvatarColor,
   join,
   directInvite,
+  onBackFromInvite,
 }) {
   return (
     <main className={`shell theme-${theme}`}>
@@ -63,9 +64,16 @@ export default function WelcomeScreen({
           </div>
         ) : (
           <form noValidate onSubmit={join}>
-            {!directInvite && <button type="button" className="back-link" onClick={() => setEntryStep('choice')}>
+            <button
+              type="button"
+              className="back-link"
+              onClick={() => {
+                if (directInvite) onBackFromInvite();
+                else setEntryStep('choice');
+              }}
+            >
               ← Back
-            </button>}
+            </button>
 
             <p className="eyebrow">{directInvite ? 'Join by invitation' : entryMode === 'join' ? 'Join a room' : 'Create a room'}</p>
 

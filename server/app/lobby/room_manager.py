@@ -4,6 +4,7 @@ import base64
 import time
 
 from app.game_modes.registry import get_game_mode
+from app.redis_client import get_room_state, save_room_state
 
 rooms = {}
 
@@ -22,8 +23,27 @@ def create_code():
 def get_or_create_room(requested_code):
     code = (requested_code or "").strip().upper() or create_code()
     if code not in rooms:
-        rooms[code] = {"code": code, "phase": "lobby", "modeId": "aware-imposter", "categoryIds": ["everyday-objects"], "clueMode": "text", "players": [], "round": None, "roundHistory": [], "chat": [], "lastResult": None, "settings": {"eliminateTies": False, "suddenDeath": True}}
+        room = restore_room(code)
+        if room is not None:
+            return room
+        rooms[code] = {"code": code, "phase": "lobby", "modeId": "aware-imposter", "categoryIds": ["everyday-objects"], "clueMode": "text", "players": [], "round": None, "roundNumber": 0, "roundHistory": [], "chat": [], "lastResult": None, "settings": {"eliminateTies": False, "suddenDeath": True}}
+        save_room_state(code, rooms[code])
     return rooms[code]
+
+
+def restore_room(room_code):
+    code = (room_code or "").strip().upper()
+    if code in rooms:
+        return rooms[code]
+    room = get_room_state(code)
+    if room is None or room.get("code") != code:
+        return None
+    now = time.monotonic()
+    for player in room.get("players", []):
+        player["connected"] = False
+        player["disconnected_at"] = now
+    rooms[code] = room
+    return room
 
 
 def create_room():
@@ -35,7 +55,8 @@ def join_room(room_code):
     if not code:
         return create_room()
     if code not in rooms:
-        raise ValueError("Room not found. Check the room code and try again.")
+        if restore_room(code) is None:
+            raise ValueError("Room not found. Check the room code and try again.")
     return rooms[code]
 
 
@@ -45,6 +66,7 @@ def add_player(room, player):
         if room["phase"] != "lobby" and not existing.get("left"):
             raise ValueError("This player is already in the room. Open a new tab or use a different player.")
         existing.update({"name": player["name"], "avatar": player["avatar"], "avatarColor": player["avatarColor"], "connected": True, "left": False})
+        existing.setdefault("sessionToken", player.get("sessionToken") or secrets.token_urlsafe(24))
         return existing
     if room["phase"] != "lobby":
         raise ValueError("This room is already playing")
@@ -54,16 +76,23 @@ def add_player(room, player):
     player.setdefault("score", 0)
     player.setdefault("connected", True)
     player.setdefault("left", False)
+    player.setdefault("sessionToken", secrets.token_urlsafe(24))
     player["isAdmin"] = not room["players"]
     room["players"].append(player)
     return player
 
 
-def rejoin_player(room, player_id, name, avatar, avatar_color):
+def reconnect_player(room, player_id, session_token):
     player = next((item for item in room["players"] if item["id"] == player_id), None)
-    if player is None or player.get("left"):
-        raise ValueError("Your room session has expired. Join again from the home screen.")
-    player.update({"name": str(name or "").strip()[:24] or player["name"], "avatar": avatar or player["avatar"], "avatarColor": avatar_color or player.get("avatarColor", "cyan"), "connected": True, "disconnected_at": None})
+    if (
+        player is None
+        or player.get("left")
+        or not isinstance(session_token, str)
+        or not isinstance(player.get("sessionToken"), str)
+        or not secrets.compare_digest(player["sessionToken"], session_token)
+    ):
+        raise ValueError("This room session is no longer available.")
+    player.update({"connected": True, "disconnected_at": None})
     return player
 
 
@@ -139,7 +168,7 @@ def public_room(room, viewer_id=None):
         raw_statements = round_state.get("statements", [])
         if isinstance(raw_statements, dict):
             statements = [
-                {"playerId": player_id, "statement": item["statement"]}
+                {"playerId": player_id, "statement": item["text"]}
                 for player_id, items in raw_statements.items()
                 for item in (items if isinstance(items, list) else [])
             ]
@@ -151,6 +180,7 @@ def public_room(room, viewer_id=None):
 
     return {
         "code": room["code"],
+        "roundNumber": room.get("roundNumber", 0),
         "phase": room["phase"],
         "modeId": room["modeId"],
         "categoryIds": room["categoryIds"],
@@ -161,6 +191,12 @@ def public_room(room, viewer_id=None):
         ],
         "activePlayerCount": len(active_players(room)),
         "gameEnded": room["phase"] == "ended",
+        "timerDeadline": round_state.get("prediction_deadline") if round_state else None,
+        "timerRemaining": (
+            max(0, round_state["prediction_deadline"] - time.time())
+            if round_state and round_state.get("prediction_deadline") is not None
+            else None
+        ),
         "lastResult": room.get("lastResult"),
         "descriptions": descriptions,
         "votesSubmitted": len(round_state.get("votes", {})) if round_state and isinstance(round_state.get("votes", {}), dict) else 0,
@@ -208,6 +244,7 @@ def start_round(room, player_id):
     if not next((player for player in players if player["id"] == player_id and player["isAdmin"]), None):
         raise ValueError("Only the room admin can start the game")
     mode = get_game_mode(room["modeId"])
+    room["roundNumber"] = room.get("roundNumber", 0) + 1
     room["lastResult"] = None
     history = room.setdefault("roundHistory", [])
     if room["modeId"] in ("aware-imposter", "unaware-imposter", "drawing-imposter"):
